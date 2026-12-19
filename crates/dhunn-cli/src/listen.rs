@@ -190,7 +190,9 @@ pub(crate) fn reason_text(store: &Store, r: &Reason) -> String {
         [a] => format!("similar {a}"),
         [a, b, ..] => format!("similar {a} and {b}"),
     };
-    format!("{what} to {}", name(store, r.like))
+    // The song named is one of the session's taste anchors (where it started, what you
+    // picked, liked or finished), not necessarily what's playing: say so.
+    format!("{what} to {} (from your taste)", name(store, r.like))
 }
 
 /// What dhunn knows about a listener, rebuilt from their history and logged sessions.

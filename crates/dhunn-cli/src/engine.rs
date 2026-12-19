@@ -1121,6 +1121,9 @@ mod tests {
             ["yt:ccccccccccc", "yt:eeeeeeeeeee"].contains(&path),
             "{path}"
         );
+        // The reason names one of your taste anchors, and says so.
+        let why = pick["why"][0].as_str().unwrap_or("");
+        assert!(why.ends_with("(from your taste)"), "{why}");
     }
 
     #[test]
