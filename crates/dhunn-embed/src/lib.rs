@@ -134,13 +134,14 @@ fn environment() -> Result<&'static Environment> {
     Ok(ENV.get_or_init(|| env))
 }
 
-fn session(env: &Environment, path: &Path) -> Result<Session> {
+fn session(env: &Environment, path: &Path, threads: Option<usize>) -> Result<Session> {
     if !path.exists() {
         return Err(EmbedError::Missing(
             path.parent().unwrap_or(path).to_owned(),
         ));
     }
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads =
+        threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     // CPU only: `ort` asks ONNX Runtime to pick the "most efficient" device by default,
     // which on macOS is CoreML — and CoreML can't run this model. CPU results are also the
     // ones the export was checked against.
@@ -161,15 +162,21 @@ fn session(env: &Environment, path: &Path) -> Result<Session> {
 impl Clap {
     /// Loads both encoders.
     pub fn load(dir: &Path) -> Result<Self> {
-        Self::open(dir, true)
+        Self::open(dir, true, None)
+    }
+
+    /// Loads both encoders, running on at most `threads` cores: slower per song, but light
+    /// enough to run in the background while music plays.
+    pub fn load_with_threads(dir: &Path, threads: usize) -> Result<Self> {
+        Self::open(dir, true, Some(threads.max(1)))
     }
 
     /// Loads only the text encoder (enough for vibe search; faster, half the memory).
     pub fn load_text(dir: &Path) -> Result<Self> {
-        Self::open(dir, false)
+        Self::open(dir, false, None)
     }
 
-    fn open(dir: &Path, with_audio: bool) -> Result<Self> {
+    fn open(dir: &Path, with_audio: bool, threads: Option<usize>) -> Result<Self> {
         let mpath = dir.join("clap.json");
         let manifest: Manifest = serde_json::from_str(
             &std::fs::read_to_string(&mpath).map_err(|_| EmbedError::Missing(dir.to_owned()))?,
@@ -185,11 +192,11 @@ impl Clap {
         let env = environment()?;
         Ok(Self {
             audio: if with_audio {
-                Some(Mutex::new(session(env, &dir.join("audio.onnx"))?))
+                Some(Mutex::new(session(env, &dir.join("audio.onnx"), threads)?))
             } else {
                 None
             },
-            text: Mutex::new(session(env, &dir.join("text.onnx"))?),
+            text: Mutex::new(session(env, &dir.join("text.onnx"), threads)?),
             tokenizer,
             manifest,
         })
@@ -359,5 +366,33 @@ mod tests {
             .unwrap();
         let dot = |u: &[f32], v: &[f32]| u.iter().zip(v).map(|(p, q)| p * q).sum::<f32>();
         assert!(dot(&a, &t[0]) > dot(&a, &t[1]));
+    }
+
+    #[test]
+    fn fewer_threads_give_the_same_embeddings() {
+        // The repo's models folder, or where `dhunn model download` puts it on Linux.
+        let installed = std::env::var_os("HOME")
+            .map(|h| Path::new(&h).join(".local/share/dhunn/models/clap"))
+            .unwrap_or_default();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/clap");
+        let dir = if repo.join("clap.json").exists() {
+            repo
+        } else {
+            installed
+        };
+        if !dir.join("clap.json").exists() {
+            eprintln!("skipping: no model in {}", dir.display());
+            return;
+        }
+        let clap = Clap::load_with_threads(&dir, 2).unwrap();
+        let n = clap.manifest.clip_samples;
+        let sr = clap.manifest.sample_rate as f64;
+        let sine: Vec<f32> = (0..n)
+            .map(|i| (0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / sr).sin()) as f32)
+            .collect();
+        let a = clap.embed_clips(&[sine]).unwrap().pop().unwrap();
+        for (x, y) in a.iter().zip(&clap.manifest.check.sine_440_head) {
+            assert!((x - y).abs() < 1e-3, "audio: {x} vs {y}");
+        }
     }
 }
