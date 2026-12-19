@@ -125,7 +125,15 @@ pub(crate) fn serve<R: BufRead, W: Write>(
         )?;
         st.dirty = false;
         let rebuild = if space.len() < 2 {
-            learning(store, &space, &mut st, &mut lines, &mut pending, &mut out)?
+            learning(
+                store,
+                &space,
+                args,
+                &mut st,
+                &mut lines,
+                &mut pending,
+                &mut out,
+            )?
         } else {
             steering(
                 store,
@@ -235,12 +243,15 @@ fn measure(store: &mut Store, req: &Value) -> std::result::Result<(), String> {
 fn learning<R: BufRead, W: Write>(
     mut store: Store,
     space: &SoundSpace,
+    args: &SteerArgs,
     st: &mut State,
     lines: &mut std::io::Lines<R>,
     pending: &mut Option<String>,
     out: &mut W,
 ) -> Result<bool> {
     let known = |store: &Store, p: &str| store.track_by_path(p).ok().flatten().is_some();
+    let who = listen::resolve_user(&store, args.user.as_deref())?
+        .map_or_else(|| "guest".to_owned(), |u| u.name);
     loop {
         let req = match request(lines, pending, st, out)? {
             None => return Ok(false),
@@ -248,7 +259,7 @@ fn learning<R: BufRead, W: Write>(
             Some(Ok(req)) => req,
         };
         let v = match req["op"].as_str().unwrap_or("") {
-            "hello" => json!({"ok": true, "protocol": PROTOCOL, "user": "guest",
+            "hello" => json!({"ok": true, "protocol": PROTOCOL, "user": who,
                               "tracks": space.len(), "mode": "learning", "exploration": 0.0}),
             "measure" => match measure(&mut store, &req) {
                 Ok(()) => {
@@ -1011,7 +1022,18 @@ mod tests {
 
     /// Runs one engine on a fresh database with these requests; returns its replies.
     fn talk(requests: &[Value]) -> Vec<Value> {
+        talk_as(None, requests)
+    }
+
+    /// Like `talk`, with this listener already added to the library.
+    fn talk_as(listener: Option<&str>, requests: &[Value]) -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
+        if let Some(name) = listener {
+            open(&dir.path().join("lib.db"))
+                .unwrap()
+                .add_user(name, 0.5)
+                .unwrap();
+        }
         let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
         let mut out = Vec::new();
         serve(
@@ -1047,6 +1069,12 @@ mod tests {
         assert_eq!(r[0]["ok"], true, "{}", r[0]);
         assert_eq!(r[0]["protocol"], 2);
         assert_eq!(r[0]["tracks"], 0);
+    }
+
+    #[test]
+    fn an_empty_library_still_says_who_is_listening() {
+        let r = talk_as(Some("Krish"), &[json!({"op": "hello"})]);
+        assert_eq!(r[0]["user"], "Krish", "{}", r[0]);
     }
 
     #[test]
