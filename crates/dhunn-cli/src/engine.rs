@@ -121,7 +121,9 @@ impl Embedder {
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<(String, dhunn_audio::MonoAudio)>();
         let handle = std::thread::spawn(move || {
-            let clap = match dhunn_embed::Clap::load(&models) {
+            // Two cores: embeddings take longer, but music playing alongside doesn't spin
+            // the fans up; picks don't wait for them.
+            let clap = match dhunn_embed::Clap::load_with_threads(&models, 2) {
                 Ok(c) => c,
                 Err(e) => return eprintln!("engine: CLAP unavailable: {e}"),
             };
