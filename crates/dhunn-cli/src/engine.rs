@@ -209,12 +209,41 @@ impl State {
     }
 }
 
+/// A WAV written to a pipe (as ffmpeg does) leaves its sizes unknown: set them to what
+/// the bytes hold, whole frames only, so it reads like any other.
+fn fill_in_sizes(wav: &mut [u8]) {
+    let u32_at = |w: &[u8], i: usize| u32::from_le_bytes([w[i], w[i + 1], w[i + 2], w[i + 3]]);
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return;
+    }
+    let riff = (wav.len() - 8) as u32;
+    if u32_at(wav, 4) > riff {
+        wav[4..8].copy_from_slice(&riff.to_le_bytes());
+    }
+    let (mut i, mut frame) = (12, 1);
+    while i + 8 <= wav.len() {
+        let size = u32_at(wav, i + 4) as usize;
+        if &wav[i..i + 4] == b"fmt " && i + 22 <= wav.len() {
+            frame = u16::from_le_bytes([wav[i + 20], wav[i + 21]]).max(1) as usize;
+        }
+        if &wav[i..i + 4] == b"data" {
+            let held = wav.len() - i - 8;
+            if size > held {
+                wav[i + 4..i + 8].copy_from_slice(&((held - held % frame) as u32).to_le_bytes());
+            }
+            return;
+        }
+        i += 8 + size + size % 2;
+    }
+}
+
 /// A base64 WAV (16-bit or float, any rate; channels are mixed) as mono samples.
 fn decode_wav(b64: &str) -> std::result::Result<dhunn_audio::MonoAudio, String> {
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
+    let mut bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| e.to_string())?;
+    fill_in_sizes(&mut bytes);
     let mut r = hound::WavReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let spec = r.spec();
     let raw: Vec<f32> = match spec.sample_format {
@@ -1299,6 +1328,27 @@ mod tests {
         }
         w.finalize().unwrap();
         base64::engine::general_purpose::STANDARD.encode(cursor.into_inner())
+    }
+
+    /// ffmpeg writing WAV to a pipe can't go back to fill in the sizes, so it leaves
+    /// them unknown (0xFFFFFFFF), as here, with the LIST chunk it adds.
+    #[test]
+    fn streamed_wavs_decode() {
+        use base64::Engine as _;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF\xff\xff\xff\xffWAVE");
+        wav.extend(b"fmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0");
+        wav.extend(b"LIST\x04\0\0\0INFO");
+        wav.extend(b"data\xff\xff\xff\xff");
+        for i in 0..48_000i32 {
+            wav.extend(((i % 100) as i16 * 100).to_le_bytes());
+        }
+        let audio = decode_wav(&base64::engine::general_purpose::STANDARD.encode(&wav)).unwrap();
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.samples.len(), 48_000);
     }
 
     #[test]
