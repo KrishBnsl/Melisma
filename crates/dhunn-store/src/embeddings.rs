@@ -24,6 +24,15 @@ impl Store {
     }
 
     /// Tracks that already have a current embedding for `model`.
+    /// Tracks with an embedding from `model`, of any version.
+    pub fn tracks_with_any_embedding(&self, model: &str) -> Result<HashSet<TrackId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT track_id FROM embeddings WHERE model = ?1")?;
+        let rows = stmt.query_map([model], |r| Ok(TrackId(r.get::<_, i64>(0)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn tracks_with_embedding(&self, model: &str, version: u32) -> Result<HashSet<TrackId>> {
         let mut stmt = self
             .conn

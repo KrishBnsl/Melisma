@@ -163,6 +163,14 @@ impl State {
         self.models.join("clap.json").exists()
     }
 
+    /// With the model installed, a song counts as measured only once it has its CLAP
+    /// embedding too; one that missed it (the player quit first) gets measured again.
+    fn complete(&self, store: &Store) -> Option<std::collections::HashSet<TrackId>> {
+        self.clap_available()
+            .then(|| store.tracks_with_any_embedding(dhunn_embed::MODEL).ok())
+            .flatten()
+    }
+
     fn clap_share(&self) -> f32 {
         self.clap_share.unwrap_or(dhunn_index::DEFAULT_CLAP_SHARE)
     }
@@ -428,12 +436,18 @@ fn learning<R: BufRead, W: Write>(
                 Err(e) => json!({"ok": false, "error": e}),
             },
             "rank" => {
+                let complete = st.complete(&store);
                 let ranks: Vec<Value> = req["paths"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|p| json!({"path": p, "measured": known(&store, p), "score": null}))
+                    .map(|p| {
+                        let t = store.track_by_path(p).ok().flatten();
+                        let measured =
+                            t.is_some_and(|t| complete.as_ref().is_none_or(|c| c.contains(&t)));
+                        json!({"path": p, "measured": measured, "score": null})
+                    })
                     .collect();
                 json!({"ok": true, "ranks": ranks})
             }
@@ -1053,6 +1067,7 @@ impl Engine<'_> {
     /// Scores for songs a player offers; songs not measured (or already heard in this
     /// session) have no score.
     fn rank(&mut self, paths: &[Value]) -> Value {
+        let complete = self.st.complete(&self.store);
         self.release_seeds();
         let measured: HashMap<String, TrackId> = self.measured(paths).into_iter().collect();
         self.sess
@@ -1068,12 +1083,13 @@ impl Engine<'_> {
             .filter_map(Value::as_str)
             .map(|p| {
                 let t = measured.get(p);
+                let done = t.is_some_and(|t| complete.as_ref().is_none_or(|c| c.contains(t)));
                 let why: Vec<String> = t
                     .and_then(|&t| self.sess.reason(t))
                     .map(|r| listen::reason_text(&self.store, &r))
                     .into_iter()
                     .collect();
-                json!({"path": p, "measured": t.is_some(),
+                json!({"path": p, "measured": done,
                        "score": t.and_then(|t| scores.get(t)), "why": why})
             })
             .collect();
@@ -1303,6 +1319,32 @@ mod tests {
         let r = talk(&[m, json!({"op": "hello"})]);
         assert_eq!(r[0]["ok"], true, "{}", r[0]);
         assert_eq!(r[1]["tracks"], 1);
+    }
+
+    #[test]
+    fn with_the_model_a_song_needs_clap_to_count_as_measured() {
+        let models = dhunn_embed::default_dir(dirs::data_dir().as_deref());
+        if !models.join("clap.json").exists() {
+            eprintln!("skipped: no CLAP model installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = measure("yt:aaaaaaaaaaa", 220.0);
+        a["audio"] = json!(wav_base64(220.0));
+        let b = measure("yt:bbbbbbbbbbb", 880.0); // no audio: no embedding
+        talk_in(dir.path(), None, &models, &[a, b]);
+        let r = talk_in(
+            dir.path(),
+            None,
+            &models,
+            &[json!({"op": "rank", "paths": ["yt:aaaaaaaaaaa", "yt:bbbbbbbbbbb"]})],
+        );
+        assert_eq!(r[0]["ranks"][0]["measured"], true, "{}", r[0]);
+        assert_eq!(
+            r[0]["ranks"][1]["measured"], false,
+            "without its embedding, measure it again: {}",
+            r[0]
+        );
     }
 
     #[test]
