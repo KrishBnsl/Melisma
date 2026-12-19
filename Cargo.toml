@@ -52,5 +52,9 @@ debug = 1
 # DSP is unusably slow unoptimized; keep tests and dev runs fast.
 [profile.dev.package."*"]
 opt-level = 3
+# Dependency debug info (onnxruntime, tokenizers) bloats every binary in target/.
+debug = false
 [profile.dev]
 opt-level = 1
+# Enough for file:line in backtraces, far smaller than full debug info.
+debug = "line-tables-only"
