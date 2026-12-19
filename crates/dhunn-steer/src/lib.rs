@@ -231,6 +231,8 @@ const USUAL_EXPLORATION: f32 = 0.05;
 pub struct Session<'a> {
     space: &'a SoundSpace,
     cfg: SessionConfig,
+    /// When set, picks come only from these tracks (songs a player offers).
+    only: Option<HashSet<TrackId>>,
     anchor: Vec<f32>,
     anchor_stack: Vec<Vec<f32>>,
     base_exploration: f32,
@@ -302,7 +304,21 @@ impl<'a> Session<'a> {
             journey: None,
             planned: false,
             cfg,
+            only: None,
         })
+    }
+
+    /// Lets these tracks be picked again in this session: for seeds that were only a
+    /// starting point and never actually played.
+    pub fn forget_heard(&mut self, tracks: &[TrackId]) {
+        for &t in tracks {
+            self.heard_songs.remove(&song_key(&self.cfg, t));
+        }
+    }
+
+    /// Limits picks (and `ranked`) to these tracks, or lifts the limit with `None`.
+    pub fn set_only(&mut self, only: Option<HashSet<TrackId>>) {
+        self.only = only;
     }
 
     /// Attaches the library map, which modes that travel (surprise, something new,
@@ -438,7 +454,9 @@ impl<'a> Session<'a> {
     /// anchor similarity, score)`. Artist-run limits are not applied here.
     fn scored(&self, pool: usize) -> Vec<(usize, TrackId, f32, f32)> {
         let fresh = |t: TrackId| {
-            !self.heard_songs.contains(&song_key(&self.cfg, t)) && !self.banned.contains(&t)
+            !self.heard_songs.contains(&song_key(&self.cfg, t))
+                && !self.banned.contains(&t)
+                && self.only.as_ref().is_none_or(|o| o.contains(&t))
         };
         let available = |t: TrackId| fresh(t) && !self.cfg.exclude.contains(&t);
         let e = self.exploration.clamp(0.0, 1.0);

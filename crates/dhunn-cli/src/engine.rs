@@ -6,8 +6,13 @@
 //! Requests (`pos` is seconds into the current song; `path` defaults to the current song):
 //!
 //! ```text
-//! {"op":"hello"}                     who is listening, how big the library is
+//! {"op":"hello"}                     who is listening, how big the library is, "protocol"
 //! {"op":"next"}                      the engine's next pick
+//! {"op":"next","from":["…"]}         the next pick from these songs only (measured ones)
+//! {"op":"rank","paths":["…"]}        scores for these songs ("measured":false if not)
+//! {"op":"measure","path":"…","title":"…","artists":["…"],"duration":…,"summary":{…}}
+//!                                    a song the player analyzed itself (`dhunn inspect
+//!                                    --json`'s summary), from then on known by that path
 //! {"op":"upcoming","n":5}            what it would play next if you listen through
 //! {"op":"played","path":"…"}         a song started (picked by the engine or by you)
 //! {"op":"finished"}                  it played to the end
@@ -33,20 +38,27 @@
 //!
 //! Every reply has `"ok"`; failures have `"error"`. A song the engine hasn't analyzed is
 //! accepted (`"known":false`) and otherwise ignored.
+//!
+//! Protocol 2 (`hello` says `"protocol":2`) lets a player that streams music bring its own
+//! songs: a path can be any ref the player chooses, such as `yt:<video id>`, as long as it
+//! isn't an absolute file path. The engine starts even with an empty library; until it has
+//! two analyzed songs it only measures and ranks (`next` answers `"learning":true`).
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
 use dhunn_core::TrackId;
-use dhunn_index::SoundSpace;
 use dhunn_index::places::Places;
+use dhunn_index::{AspectWeights, SoundSpace};
 use dhunn_profile::Friend;
 use dhunn_steer::{Feedback, Mode, Session};
 use dhunn_store::{EventKind, SessionId, Store, User};
 use serde_json::{Value, json};
 
+use crate::library::open;
 use crate::listen::{self, SteerArgs};
 
 struct Engine<'a> {
@@ -61,45 +73,263 @@ struct Engine<'a> {
     session: SessionId,
     user: Option<dhunn_core::UserId>,
     who: String,
+    st: State,
+    /// Where this session started, until a player first offers its own songs.
+    seeds: Vec<TrackId>,
+}
+
+/// What outlives a rebuild of the sound space: the session so far, and the song playing.
+#[derive(Default)]
+struct State {
+    session: Option<SessionId>,
+    /// Everything that steered this session, replayed after a rebuild.
+    steps: Vec<Step>,
     /// The engine's last pick, so a `played` for it isn't taken as your own choice.
     offered: Option<TrackId>,
     /// The song playing now, with its length.
     current: Option<(TrackId, Duration)>,
+    /// A song was measured since the sound space was built.
+    dirty: bool,
+}
+
+#[derive(Clone)]
+enum Step {
+    From(TrackId),
+    Observe(TrackId),
+    Feedback(TrackId, Feedback),
+    Mode(Value),
+    Surprise,
 }
 
 pub fn run(db: &Path, args: &SteerArgs) -> Result<()> {
-    let (store, space) = listen::load(db)?;
-    let places = Places::build(&space);
+    serve(db, args, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// Answers requests from `input` until it ends or says quit. After a song is measured,
+/// the next request that needs the sound space rebuilds it (and replays the session).
+pub(crate) fn serve<R: BufRead, W: Write>(
+    db: &Path,
+    args: &SteerArgs,
+    input: R,
+    mut out: W,
+) -> Result<()> {
+    let mut lines = input.lines();
+    let mut st = State::default();
+    let mut pending = None;
+    loop {
+        let store = open(db)?;
+        let space = SoundSpace::from_store_blended(
+            &store,
+            &AspectWeights::default(),
+            dhunn_index::DEFAULT_CLAP_SHARE,
+        )?;
+        st.dirty = false;
+        let rebuild = if space.len() < 2 {
+            learning(store, &space, &mut st, &mut lines, &mut pending, &mut out)?
+        } else {
+            steering(
+                store,
+                &space,
+                args,
+                &mut st,
+                &mut lines,
+                &mut pending,
+                &mut out,
+            )?
+        };
+        if !rebuild {
+            return Ok(());
+        }
+    }
+}
+
+/// The next request, or None at the end of input. A request that needs a rebuild first
+/// is put back in `pending` and returned as `Err(())`.
+fn request<R: BufRead, W: Write>(
+    lines: &mut std::io::Lines<R>,
+    pending: &mut Option<String>,
+    st: &State,
+    out: &mut W,
+) -> Result<Option<std::result::Result<Value, ()>>> {
+    loop {
+        let line = match pending.take() {
+            Some(l) => l,
+            None => match lines.next() {
+                Some(l) => l?,
+                None => return Ok(None),
+            },
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => req,
+            Err(err) => {
+                reply(
+                    out,
+                    &json!({"ok": false, "error": format!("bad request: {err}")}),
+                )?;
+                continue;
+            }
+        };
+        let op = req["op"].as_str().unwrap_or("");
+        if st.dirty && op != "measure" && op != "quit" {
+            *pending = Some(line);
+            return Ok(Some(Err(())));
+        }
+        return Ok(Some(Ok(req)));
+    }
+}
+
+fn reply<W: Write>(out: &mut W, v: &Value) -> Result<()> {
+    writeln!(out, "{v}")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Stores a song a player analyzed (`dhunn inspect --json`'s summary), under the path or
+/// ref the player knows it by, e.g. `yt:<video id>`.
+fn measure(store: &mut Store, req: &Value) -> std::result::Result<(), String> {
+    let path = req["path"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .ok_or("measure needs a path")?;
+    let summary: dhunn_dsp::DspSummary = serde_json::from_value(req["summary"].clone())
+        .map_err(|e| format!("not a DSP summary: {e}"))?;
+    let artists = req["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| dhunn_core::ArtistCredit {
+            name: name.to_owned(),
+            role: dhunn_core::ArtistRole::Primary,
+            mb_artist_id: None,
+        })
+        .collect();
+    let meta = dhunn_core::TrackMeta {
+        title: req["title"].as_str().unwrap_or(path).to_owned(),
+        album: None,
+        year: None,
+        duration_s: req["duration"].as_f64().unwrap_or(0.0),
+        mb_recording_id: None,
+        artists,
+    };
+    let analysis = dhunn_store::NewAnalysis {
+        content_hash: path.to_owned(),
+        meta,
+        features: summary.feature_vec(),
+        summary_json: Some(req["summary"].to_string()),
+    };
+    let stamp = dhunn_store::FileStamp {
+        size: 0,
+        mtime_ns: 0,
+    };
+    store
+        .save_analysis(path, stamp, &analysis)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Requests before there are two analyzed songs: measuring works, picking doesn't yet.
+fn learning<R: BufRead, W: Write>(
+    mut store: Store,
+    space: &SoundSpace,
+    st: &mut State,
+    lines: &mut std::io::Lines<R>,
+    pending: &mut Option<String>,
+    out: &mut W,
+) -> Result<bool> {
+    let known = |store: &Store, p: &str| store.track_by_path(p).ok().flatten().is_some();
+    loop {
+        let req = match request(lines, pending, st, out)? {
+            None => return Ok(false),
+            Some(Err(())) => return Ok(true),
+            Some(Ok(req)) => req,
+        };
+        let v = match req["op"].as_str().unwrap_or("") {
+            "hello" => json!({"ok": true, "protocol": PROTOCOL, "user": "guest",
+                              "tracks": space.len(), "mode": "learning", "exploration": 0.0}),
+            "measure" => match measure(&mut store, &req) {
+                Ok(()) => {
+                    st.dirty = true;
+                    json!({"ok": true})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            },
+            "rank" => {
+                let ranks: Vec<Value> = req["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|p| json!({"path": p, "measured": false, "score": null}))
+                    .collect();
+                json!({"ok": true, "ranks": ranks})
+            }
+            "played" => json!({"ok": true,
+                               "known": req["path"].as_str().is_some_and(|p| known(&store, p))}),
+            "quit" => {
+                reply(out, &json!({"ok": true}))?;
+                return Ok(false);
+            }
+            "finished" | "skip" | "choose" | "pause" | "resume" | "seek" | "from" | "like"
+            | "unlike" | "likes" | "dislike" => json!({"ok": true}),
+            _ => json!({"ok": false, "learning": true, "error": format!(
+                "Melisma needs at least 2 analyzed songs to choose; it has {}", space.len())}),
+        };
+        reply(out, &v)?;
+    }
+}
+
+/// Requests with a sound space to steer in. Returns true when it needs rebuilding.
+fn steering<R: BufRead, W: Write>(
+    store: Store,
+    space: &SoundSpace,
+    args: &SteerArgs,
+    st: &mut State,
+    lines: &mut std::io::Lines<R>,
+    pending: &mut Option<String>,
+    out: &mut W,
+) -> Result<bool> {
+    let places = Places::build(space);
     let user = listen::resolve_user(&store, args.user.as_deref())?;
-    let seeds = listen::resolve_seeds(&store, &space, &args.seeds, user.as_ref())?;
-    let known = listen::know(&store, &space, user.as_ref())?;
-    let friends = listen::session_friends(&store, &space, user.as_ref(), known.as_ref())?;
+    let seeds = listen::resolve_seeds(&store, space, &args.seeds, user.as_ref())?;
+    let known = listen::know(&store, space, user.as_ref())?;
+    let friends = listen::session_friends(&store, space, user.as_ref(), known.as_ref())?;
     let cfg = listen::session_config(
         &store,
-        &space,
+        space,
         user.as_ref(),
         known.as_ref(),
         &friends,
         args,
         listen::now_ms() as u64,
     )?;
-    let retainer = listen::retainer(&space, known.as_ref());
-    let sess = listen::start(&space, &places, &seeds, cfg, retainer.as_ref())?;
-    let params = json!({
-        "seeds": seeds.iter().map(|t| t.0).collect::<Vec<_>>(),
-        "exploration": sess.exploration(),
-        "client": "engine",
-        "private": args.private,
-    });
+    let retainer = listen::retainer(space, known.as_ref());
+    let sess = listen::start(space, &places, &seeds, cfg, retainer.as_ref())?;
     let mut store = store;
-    let session = store.start_session(
-        user.as_ref().map(|u| u.id),
-        sess.mode().name(),
-        &params.to_string(),
-    )?;
+    let session = match st.session {
+        Some(s) => s,
+        None => {
+            let params = json!({
+                "seeds": seeds.iter().map(|t| t.0).collect::<Vec<_>>(),
+                "exploration": sess.exploration(),
+                "client": "engine",
+                "private": args.private,
+            });
+            let s = store.start_session(
+                user.as_ref().map(|u| u.id),
+                sess.mode().name(),
+                &params.to_string(),
+            )?;
+            st.session = Some(s);
+            s
+        }
+    };
     let mut e = Engine {
         store,
-        space: &space,
+        space,
         sess,
         known: known.as_ref(),
         listener: user.clone(),
@@ -111,36 +341,65 @@ pub fn run(db: &Path, args: &SteerArgs) -> Result<()> {
         who: user
             .as_ref()
             .map_or_else(|| "guest".into(), |u| u.name.clone()),
-        offered: None,
-        current: None,
+        st: std::mem::take(st),
+        seeds,
     };
+    e.replay();
     let tracks = space.len();
-
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let (reply, quit) = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => e.handle(&req, tracks),
-            Err(err) => (
-                json!({"ok": false, "error": format!("bad request: {err}")}),
-                false,
-            ),
+    let rebuild = loop {
+        let req = match request(lines, pending, &e.st, out)? {
+            None => break false,
+            Some(Err(())) => break true,
+            Some(Ok(req)) => req,
         };
-        writeln!(out, "{reply}")?;
-        out.flush()?;
+        let (v, quit) = e.handle(&req, tracks);
+        reply(out, &v)?;
         if quit {
-            break;
+            break false;
         }
+    };
+    if !rebuild {
+        e.store.end_session(e.session)?;
     }
-    e.store.end_session(e.session)?;
-    Ok(())
+    *st = std::mem::take(&mut e.st);
+    Ok(rebuild)
 }
 
+/// The engine protocol version (2: songs can be measured by the player, and chosen from
+/// a set it offers).
+const PROTOCOL: u32 = 2;
+
 impl Engine<'_> {
+    /// Applies a step to the session and remembers it for the next rebuild.
+    fn step(&mut self, step: Step) {
+        self.apply(&step);
+        self.st.steps.push(step);
+    }
+
+    fn apply(&mut self, step: &Step) {
+        match step {
+            Step::From(t) => self.sess.start_from(*t),
+            Step::Observe(t) => self.sess.observe(*t),
+            Step::Feedback(t, fb) => self.sess.feedback(*t, *fb),
+            Step::Mode(req) => {
+                let _ = self.set_mode(req);
+            }
+            Step::Surprise => self.sess.set_mode(Mode::Surprise),
+        }
+    }
+
+    /// Steers a freshly built session the way this one has been steered so far.
+    fn replay(&mut self) {
+        for step in self.st.steps.clone() {
+            if let Step::Observe(t) | Step::From(t) | Step::Feedback(t, _) = step
+                && !self.space.contains(t)
+            {
+                continue;
+            }
+            self.apply(&step);
+        }
+    }
+
     fn log(&mut self, t: Option<TrackId>, kind: EventKind, pos: Option<Duration>) {
         let pos = pos.map(|d| d.as_millis() as i64);
         if let Err(err) = self
@@ -171,28 +430,43 @@ impl Engine<'_> {
         // The song a request is about: the given path, or the current song.
         let target = match req["path"].as_str() {
             Some(p) => self.track_at(p),
-            None => self.current.map(|c| c.0),
+            None => self.st.current.map(|c| c.0),
         };
         let ok = json!({"ok": true});
         let reply = match op {
             "hello" => json!({
                 "ok": true,
+                "protocol": PROTOCOL,
                 "user": self.who,
                 "tracks": tracks,
                 "mode": self.mode(),
                 "exploration": self.sess.exploration(),
             }),
-            "next" => self.next(),
+            "next" => match req["from"].as_array() {
+                Some(from) => self.next_from(from),
+                None => self.next(),
+            },
+            "rank" => self.rank(req["paths"].as_array().map_or(&[][..], |v| v.as_slice())),
+            "measure" => match measure(&mut self.store, req) {
+                Ok(()) => {
+                    self.st.dirty = true;
+                    json!({"ok": true})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            },
             "from" => {
                 let Some(t) = target else {
                     return (json!({"ok": true, "known": false}), false);
                 };
-                self.sess.start_from(t);
+                self.step(Step::From(t));
                 json!({"ok": true, "known": true})
             }
             "mode" => match self.set_mode(req) {
-                Ok(()) => json!({"ok": true, "mode": self.mode(),
-                                 "exploration": self.sess.exploration()}),
+                Ok(()) => {
+                    self.st.steps.push(Step::Mode(req.clone()));
+                    json!({"ok": true, "mode": self.mode(),
+                           "exploration": self.sess.exploration()})
+                }
                 Err(err) => json!({"ok": false, "error": err.to_string()}),
             },
             "taste-export" => match self.taste_export() {
@@ -264,14 +538,14 @@ impl Engine<'_> {
             "upcoming" => self.upcoming(req["n"].as_u64().unwrap_or(5) as usize),
             "played" => {
                 let Some(t) = target else {
-                    self.current = None;
+                    self.st.current = None;
                     return (json!({"ok": true, "known": false}), false);
                 };
-                if self.offered != Some(t) {
+                if self.st.offered != Some(t) {
                     // You chose it yourself: the session follows you there.
-                    self.sess.observe(t);
+                    self.step(Step::Observe(t));
                 }
-                self.offered = None;
+                self.st.offered = None;
                 let length = self
                     .store
                     .track(t)
@@ -280,30 +554,30 @@ impl Engine<'_> {
                     .map_or(Duration::ZERO, |r| {
                         Duration::from_secs_f64(r.duration_s.max(0.0))
                     });
-                self.current = Some((t, length));
+                self.st.current = Some((t, length));
                 self.log(Some(t), EventKind::Play, Some(Duration::ZERO));
                 json!({"ok": true, "known": true})
             }
             "finished" => {
-                if let Some((t, length)) = self.current.take() {
+                if let Some((t, length)) = self.st.current.take() {
                     self.log(Some(t), EventKind::Complete, Some(length));
-                    self.sess.feedback(t, Feedback::Finished);
+                    self.step(Step::Feedback(t, Feedback::Finished));
                 }
                 ok
             }
             "skip" => {
-                if let Some((t, length)) = self.current.take() {
+                if let Some((t, length)) = self.st.current.take() {
                     let at = match (pos, length.is_zero()) {
                         (Some(p), false) => (p.as_secs_f32() / length.as_secs_f32()).min(1.0),
                         _ => 0.0,
                     };
                     self.log(Some(t), EventKind::Skip, pos);
-                    self.sess.feedback(t, Feedback::Skipped { at });
+                    self.step(Step::Feedback(t, Feedback::Skipped { at }));
                 }
                 ok
             }
             "choose" => {
-                if let Some((t, _)) = self.current.take() {
+                if let Some((t, _)) = self.st.current.take() {
                     self.log(Some(t), EventKind::Choose, pos);
                 }
                 ok
@@ -320,25 +594,25 @@ impl Engine<'_> {
                 let message = match op {
                     "like" => {
                         self.log(Some(t), EventKind::Like, pos);
-                        self.sess.feedback(t, Feedback::Like);
+                        self.step(Step::Feedback(t, Feedback::Like));
                         "loved · more like this".to_owned()
                     }
                     "dislike" => {
                         self.log(Some(t), EventKind::Dislike, pos);
-                        self.sess.feedback(t, Feedback::Dislike);
-                        if self.current.is_some_and(|c| c.0 == t) {
-                            self.current = None;
+                        self.step(Step::Feedback(t, Feedback::Dislike));
+                        if self.st.current.is_some_and(|c| c.0 == t) {
+                            self.st.current = None;
                         }
                         "never again".to_owned()
                     }
                     "further" => {
                         self.log(Some(t), EventKind::Further, pos);
-                        self.sess.feedback(t, Feedback::Further);
+                        self.step(Step::Feedback(t, Feedback::Further));
                         format!("further out · exploration {:.2}", self.sess.exploration())
                     }
                     "back" => {
                         self.log(Some(t), EventKind::Back, pos);
-                        self.sess.feedback(t, Feedback::Back);
+                        self.step(Step::Feedback(t, Feedback::Back));
                         format!(
                             "back toward home · exploration {:.2}",
                             self.sess.exploration()
@@ -346,7 +620,7 @@ impl Engine<'_> {
                     }
                     _ => {
                         self.log(Some(t), EventKind::Surprise, pos);
-                        self.sess.set_mode(Mode::Surprise);
+                        self.step(Step::Surprise);
                         "a surprise is coming up next".to_owned()
                     }
                 };
@@ -359,13 +633,13 @@ impl Engine<'_> {
                     "resume" => EventKind::Resume,
                     _ => EventKind::Seek,
                 };
-                if let Some((t, _)) = self.current {
+                if let Some((t, _)) = self.st.current {
                     self.log(Some(t), kind, pos);
                 }
                 ok
             }
             "quit" => {
-                if let Some((t, _)) = self.current.take() {
+                if let Some((t, _)) = self.st.current.take() {
                     self.log(Some(t), EventKind::Quit, pos);
                 }
                 return (ok, true);
@@ -557,7 +831,8 @@ impl Engine<'_> {
                 self.log(Some(t), EventKind::Error, None);
                 continue;
             };
-            self.offered = Some(t);
+            self.st.offered = Some(t);
+            self.st.steps.push(Step::Observe(t));
             song["ok"] = json!(true);
             song["mode"] = json!(self.mode());
             song["exploration"] = json!(self.sess.exploration());
@@ -566,10 +841,78 @@ impl Engine<'_> {
         json!({"ok": false, "error": "couldn't find a playable song"})
     }
 
+    /// A player offering its own songs means the engine's seeds were only a starting
+    /// point: they can be picked like any other song (unless they really played).
+    fn release_seeds(&mut self) {
+        let played: Vec<TrackId> = self
+            .st
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Observe(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let seeds: Vec<TrackId> = std::mem::take(&mut self.seeds)
+            .into_iter()
+            .filter(|t| !played.contains(t))
+            .collect();
+        self.sess.forget_heard(&seeds);
+    }
+
+    /// The next pick from songs a player offers (only those it has measured).
+    fn next_from(&mut self, from: &[Value]) -> Value {
+        self.release_seeds();
+        let only = self.measured(from);
+        if only.is_empty() {
+            return json!({"ok": false, "error": "none of these songs have been measured"});
+        }
+        self.sess
+            .set_only(Some(only.into_iter().map(|(_, t)| t).collect()));
+        let pick = self.next();
+        self.sess.set_only(None);
+        pick
+    }
+
+    /// Scores for songs a player offers; songs not measured (or already heard in this
+    /// session) have no score.
+    fn rank(&mut self, paths: &[Value]) -> Value {
+        self.release_seeds();
+        let measured: HashMap<String, TrackId> = self.measured(paths).into_iter().collect();
+        self.sess
+            .set_only(Some(measured.values().copied().collect()));
+        let scores: HashMap<TrackId, f32> = self
+            .sess
+            .ranked(measured.len().max(1))
+            .into_iter()
+            .collect();
+        self.sess.set_only(None);
+        let ranks: Vec<Value> = paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|p| {
+                let t = measured.get(p);
+                json!({"path": p, "measured": t.is_some(),
+                       "score": t.and_then(|t| scores.get(t))})
+            })
+            .collect();
+        json!({"ok": true, "ranks": ranks})
+    }
+
+    /// The paths among these that are measured songs in the sound space.
+    fn measured(&self, paths: &[Value]) -> Vec<(String, TrackId)> {
+        paths
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|p| Some((p.to_owned(), self.track_at(p)?)))
+            .filter(|(_, t)| self.space.contains(*t))
+            .collect()
+    }
+
     /// What melisma would play next if you listen straight through (a forecast: skipping
     /// or steering changes it).
     fn upcoming(&self, n: usize) -> Value {
-        let current = self.current.map(|c| c.0);
+        let current = self.st.current.map(|c| c.0);
         let songs: Vec<Value> = self
             .sess
             .forecast(current, n.clamp(1, 20))
@@ -583,7 +926,8 @@ impl Engine<'_> {
     fn describe(&self, pick: &dhunn_steer::Pick) -> Option<Value> {
         let t = pick.track;
         let path = self.store.track_path(t).ok().flatten()?;
-        if !Path::new(&path).exists() {
+        // A player's ref (`yt:…`) isn't a file; a file must still be there.
+        if Path::new(&path).is_absolute() && !Path::new(&path).exists() {
             return None;
         }
         let row = self.store.track(t).ok().flatten();
@@ -621,5 +965,203 @@ impl Engine<'_> {
             })),
             "facts": listen::facts(&self.store, t),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listen::ModeArg;
+
+    fn args() -> SteerArgs {
+        SteerArgs {
+            seeds: vec![],
+            user: None,
+            adventure: None,
+            mode: ModeArg::Drift,
+            to: None,
+            vibe: None,
+            friend: None,
+            with: vec![],
+            solo: false,
+            private: false,
+        }
+    }
+
+    /// The summary `dhunn inspect --json` would print for a tone at `hz`, pulsing at `bpm`.
+    fn summary(hz: f32, bpm: f32) -> Value {
+        let sr = dhunn_core::ANALYSIS_SAMPLE_RATE;
+        let samples: Vec<f32> = (0..sr * 8)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * bpm / 60.0 * t).sin().max(0.0);
+                pulse
+                    * (0.5 * (std::f32::consts::TAU * hz * t).sin()
+                        + 0.2 * (std::f32::consts::TAU * 2.0 * hz * t).sin())
+            })
+            .collect();
+        let (s, _) = dhunn_dsp::analyze(&samples, sr, &Default::default()).unwrap();
+        serde_json::to_value(s).unwrap()
+    }
+
+    fn measure(path: &str, hz: f32) -> Value {
+        json!({"op": "measure", "path": path, "title": path, "artists": ["Someone"],
+               "duration": 200.0, "summary": summary(hz, 60.0 + hz / 10.0)})
+    }
+
+    /// Runs one engine on a fresh database with these requests; returns its replies.
+    fn talk(requests: &[Value]) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+        let mut out = Vec::new();
+        serve(
+            &dir.path().join("lib.db"),
+            &args(),
+            input.as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    const TONES: [(&str, f32); 6] = [
+        ("yt:aaaaaaaaaaa", 110.0),
+        ("yt:bbbbbbbbbbb", 220.0),
+        ("yt:ccccccccccc", 330.0),
+        ("yt:ddddddddddd", 440.0),
+        ("yt:eeeeeeeeeee", 880.0),
+        ("yt:fffffffffff", 1760.0),
+    ];
+
+    fn measure_all() -> Vec<Value> {
+        TONES.iter().map(|(p, hz)| measure(p, *hz)).collect()
+    }
+
+    #[test]
+    fn an_empty_library_starts_and_speaks_protocol_2() {
+        let r = talk(&[json!({"op": "hello"})]);
+        assert_eq!(r[0]["ok"], true, "{}", r[0]);
+        assert_eq!(r[0]["protocol"], 2);
+        assert_eq!(r[0]["tracks"], 0);
+    }
+
+    #[test]
+    fn a_measured_song_is_known_by_its_ref() {
+        let r = talk(&[
+            measure("yt:aaaaaaaaaaa", 220.0),
+            json!({"op": "played", "path": "yt:aaaaaaaaaaa"}),
+            json!({"op": "hello"}),
+        ]);
+        assert_eq!(r[0]["ok"], true, "{}", r[0]);
+        assert_eq!(r[1]["known"], true, "{}", r[1]);
+        assert_eq!(r[2]["tracks"], 1);
+    }
+
+    #[test]
+    fn measuring_a_song_again_updates_it() {
+        let r = talk(&[
+            measure("yt:aaaaaaaaaaa", 220.0),
+            measure("yt:aaaaaaaaaaa", 440.0),
+            json!({"op": "hello"}),
+        ]);
+        assert_eq!(r[2]["tracks"], 1);
+    }
+
+    #[test]
+    fn a_summary_that_is_not_one_is_refused() {
+        let r = talk(&[
+            json!({"op": "measure", "path": "yt:aaaaaaaaaaa", "title": "x",
+                              "summary": {"nope": 1}}),
+        ]);
+        assert_eq!(r[0]["ok"], false);
+    }
+
+    #[test]
+    fn next_picks_only_from_the_offered_songs() {
+        let mut reqs = measure_all();
+        reqs.push(json!({"op": "from", "path": "yt:aaaaaaaaaaa"}));
+        reqs.push(json!({"op": "next", "from": ["yt:ccccccccccc", "yt:eeeeeeeeeee"]}));
+        let r = talk(&reqs);
+        let pick = &r[r.len() - 1];
+        assert_eq!(pick["ok"], true, "{pick}");
+        let path = pick["path"].as_str().unwrap();
+        assert!(
+            ["yt:ccccccccccc", "yt:eeeeeeeeeee"].contains(&path),
+            "{path}"
+        );
+    }
+
+    #[test]
+    fn next_from_songs_it_has_not_measured_says_so() {
+        let mut reqs = measure_all();
+        reqs.push(json!({"op": "next", "from": ["yt:zzzzzzzzzzz"]}));
+        let r = talk(&reqs);
+        assert_eq!(r[r.len() - 1]["ok"], false);
+    }
+
+    #[test]
+    fn songs_measured_during_a_session_can_be_picked() {
+        let mut reqs: Vec<Value> = measure_all()[..4].to_vec();
+        reqs.push(json!({"op": "next", "from": ["yt:bbbbbbbbbbb"]}));
+        reqs.push(measure("yt:fffffffffff", 1760.0));
+        reqs.push(json!({"op": "next", "from": ["yt:fffffffffff"]}));
+        let r = talk(&reqs);
+        assert_eq!(r[4]["path"], "yt:bbbbbbbbbbb", "{}", r[4]);
+        assert_eq!(r[6]["path"], "yt:fffffffffff", "{}", r[6]);
+    }
+
+    #[test]
+    fn a_dislike_lasts_through_a_rebuild() {
+        let mut reqs: Vec<Value> = measure_all()[..5].to_vec();
+        reqs.push(json!({"op": "from", "path": "yt:aaaaaaaaaaa"}));
+        reqs.push(json!({"op": "dislike", "path": "yt:bbbbbbbbbbb"}));
+        reqs.push(measure("yt:fffffffffff", 1760.0)); // forces a rebuild
+        for _ in 0..5 {
+            reqs.push(json!({"op": "next", "from": ["yt:bbbbbbbbbbb", "yt:fffffffffff"]}));
+        }
+        let r = talk(&reqs);
+        for pick in &r[8..] {
+            assert_ne!(pick["path"], "yt:bbbbbbbbbbb", "{pick}");
+        }
+    }
+
+    #[test]
+    fn rank_scores_measured_songs_and_marks_the_rest() {
+        let mut reqs = measure_all();
+        reqs.push(json!({"op": "from", "path": "yt:aaaaaaaaaaa"}));
+        reqs.push(json!({"op": "rank", "paths": ["yt:bbbbbbbbbbb", "yt:zzzzzzzzzzz"]}));
+        let r = talk(&reqs);
+        let ranks = r[r.len() - 1]["ranks"].as_array().unwrap().clone();
+        let by: HashMap<&str, &Value> = ranks
+            .iter()
+            .map(|x| (x["path"].as_str().unwrap(), x))
+            .collect();
+        assert_eq!(by["yt:bbbbbbbbbbb"]["measured"], true);
+        assert!(by["yt:bbbbbbbbbbb"]["score"].is_number());
+        assert_eq!(by["yt:zzzzzzzzzzz"]["measured"], false);
+    }
+
+    #[test]
+    fn the_song_the_engine_started_from_can_still_be_picked() {
+        // With two songs, one of them is the session's starting point.
+        let r = talk(&[
+            measure("yt:aaaaaaaaaaa", 220.0),
+            measure("yt:bbbbbbbbbbb", 880.0),
+            json!({"op": "next", "from": ["yt:aaaaaaaaaaa"]}),
+            json!({"op": "next", "from": ["yt:bbbbbbbbbbb"]}),
+        ]);
+        assert_eq!(r[2]["path"], "yt:aaaaaaaaaaa", "{}", r[2]);
+        assert_eq!(r[3]["path"], "yt:bbbbbbbbbbb", "{}", r[3]);
+    }
+
+    #[test]
+    fn rank_before_there_is_a_library_marks_everything_unmeasured() {
+        let r = talk(&[json!({"op": "rank", "paths": ["yt:aaaaaaaaaaa"]})]);
+        assert_eq!(r[0]["ok"], true);
+        assert_eq!(r[0]["ranks"][0]["measured"], false);
     }
 }
