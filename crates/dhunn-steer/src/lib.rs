@@ -628,7 +628,8 @@ impl<'a> Session<'a> {
         })
     }
 
-    fn reason(&self, track: TrackId) -> Option<Reason> {
+    /// Why `track` fits: the closest of the session's taste anchors, and what they share.
+    pub fn reason(&self, track: TrackId) -> Option<Reason> {
         let like = self
             .positives
             .iter()

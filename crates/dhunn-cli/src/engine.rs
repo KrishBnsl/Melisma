@@ -9,7 +9,8 @@
 //! {"op":"hello"}                     who is listening, how big the library is, "protocol"
 //! {"op":"next"}                      the engine's next pick
 //! {"op":"next","from":["…"]}         the next pick from these songs only (measured ones)
-//! {"op":"rank","paths":["…"]}        scores for these songs ("measured":false if not)
+//! {"op":"rank","paths":["…"]}        scores and reasons ("why") for these songs
+//!                                    ("measured":false if not); changes nothing
 //! {"op":"measure","path":"…","title":"…","artists":["…"],"duration":…,"summary":{…}}
 //!                                    a song the player analyzed itself (`dhunn inspect
 //!                                    --json`'s summary), from then on known by that path
@@ -903,8 +904,13 @@ impl Engine<'_> {
             .filter_map(Value::as_str)
             .map(|p| {
                 let t = measured.get(p);
+                let why: Vec<String> = t
+                    .and_then(|&t| self.sess.reason(t))
+                    .map(|r| listen::reason_text(&self.store, &r))
+                    .into_iter()
+                    .collect();
                 json!({"path": p, "measured": t.is_some(),
-                       "score": t.and_then(|t| scores.get(t))})
+                       "score": t.and_then(|t| scores.get(t)), "why": why})
             })
             .collect();
         json!({"ok": true, "ranks": ranks})
@@ -1173,6 +1179,11 @@ mod tests {
             .collect();
         assert_eq!(by["yt:bbbbbbbbbbb"]["measured"], true);
         assert!(by["yt:bbbbbbbbbbb"]["score"].is_number());
+        let why = by["yt:bbbbbbbbbbb"]["why"][0].as_str().unwrap_or("");
+        assert!(
+            why.ends_with("(from your taste)"),
+            "rank explains its scores: {why:?}"
+        );
         assert_eq!(by["yt:zzzzzzzzzzz"]["measured"], false);
     }
 
