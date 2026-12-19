@@ -263,7 +263,7 @@ fn learning<R: BufRead, W: Write>(
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|p| json!({"path": p, "measured": false, "score": null}))
+                    .map(|p| json!({"path": p, "measured": known(&store, p), "score": null}))
                     .collect();
                 json!({"ok": true, "ranks": ranks})
             }
@@ -1156,6 +1156,16 @@ mod tests {
         ]);
         assert_eq!(r[2]["path"], "yt:aaaaaaaaaaa", "{}", r[2]);
         assert_eq!(r[3]["path"], "yt:bbbbbbbbbbb", "{}", r[3]);
+    }
+
+    #[test]
+    fn rank_with_one_song_says_it_is_measured() {
+        let r = talk(&[
+            measure("yt:aaaaaaaaaaa", 220.0),
+            json!({"op": "rank", "paths": ["yt:aaaaaaaaaaa", "yt:zzzzzzzzzzz"]}),
+        ]);
+        assert_eq!(r[1]["ranks"][0]["measured"], true, "{}", r[1]);
+        assert_eq!(r[1]["ranks"][1]["measured"], false, "{}", r[1]);
     }
 
     #[test]
