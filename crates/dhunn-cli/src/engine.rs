@@ -14,6 +14,10 @@
 //! {"op":"measure","path":"…","title":"…","artists":["…"],"duration":…,"summary":{…}}
 //!                                    a song the player analyzed itself (`dhunn inspect
 //!                                    --json`'s summary), from then on known by that path
+//!                                    with "audio" (a base64 WAV), it also gets a CLAP
+//!                                    embedding in the background when the model is installed
+//! {"op":"hello","clap_share":0.5}     a streaming player can ask CLAP to count for more;
+//!                                    hello says "clap" (model installed) and "clap_share"
 //! {"op":"upcoming","n":5}            what it would play next if you listen through
 //! {"op":"played","path":"…"}         a song started (picked by the engine or by you)
 //! {"op":"finished"}                  it played to the end
@@ -91,6 +95,137 @@ struct State {
     current: Option<(TrackId, Duration)>,
     /// A song was measured since the sound space was built.
     dirty: bool,
+    /// Share of "sounds like" from CLAP, if the player asked for one (`hello`).
+    clap_share: Option<f32>,
+    /// Where the CLAP model is looked for, and the library (for the embedding thread).
+    models: std::path::PathBuf,
+    db: std::path::PathBuf,
+    /// Computes CLAP embeddings for measured songs in the background, once started.
+    embedder: Option<Embedder>,
+    /// An embedding was saved since the sound space was built.
+    embedded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A thread that loads CLAP once and embeds songs players measured, so the engine keeps
+/// answering while it works (an embedding takes a second or two of every core).
+struct Embedder {
+    tx: std::sync::mpsc::Sender<(String, dhunn_audio::MonoAudio)>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Embedder {
+    fn spawn(
+        db: std::path::PathBuf,
+        models: std::path::PathBuf,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, dhunn_audio::MonoAudio)>();
+        let handle = std::thread::spawn(move || {
+            let clap = match dhunn_embed::Clap::load(&models) {
+                Ok(c) => c,
+                Err(e) => return eprintln!("engine: CLAP unavailable: {e}"),
+            };
+            let mut store = match open(&db) {
+                Ok(s) => s,
+                Err(e) => return eprintln!("engine: CLAP can't open the library: {e}"),
+            };
+            for (path, audio) in rx {
+                let saved = clap
+                    .embed_track(&audio)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| {
+                        let t = store
+                            .track_by_path(&path)
+                            .map_err(|e| e.to_string())?
+                            .ok_or("not measured")?;
+                        store
+                            .save_embedding(t, dhunn_embed::MODEL, clap.version(), &v)
+                            .map_err(|e| e.to_string())
+                    });
+                match saved {
+                    Ok(()) => done.store(true, std::sync::atomic::Ordering::Relaxed),
+                    Err(e) => eprintln!("engine: no CLAP embedding for {path}: {e}"),
+                }
+            }
+        });
+        Self { tx, handle }
+    }
+
+    /// Embeds what is still queued, then stops.
+    fn finish(self) {
+        drop(self.tx);
+        let _ = self.handle.join();
+    }
+}
+
+impl State {
+    fn clap_available(&self) -> bool {
+        self.models.join("clap.json").exists()
+    }
+
+    fn clap_share(&self) -> f32 {
+        self.clap_share.unwrap_or(dhunn_index::DEFAULT_CLAP_SHARE)
+    }
+
+    /// `hello` may set the CLAP share (a streaming player asks for more than a local one).
+    fn hello(&mut self, req: &Value) {
+        if let Some(share) = req["clap_share"]
+            .as_f64()
+            .filter(|s| (0.0..=1.0).contains(s))
+            && self.clap_share != Some(share as f32)
+        {
+            self.clap_share = Some(share as f32);
+            self.dirty = true;
+        }
+    }
+
+    /// Queues the audio a player sent with `measure` for a CLAP embedding.
+    fn queue_audio(&mut self, req: &Value) {
+        let (Some(path), Some(audio)) = (req["path"].as_str(), req["audio"].as_str()) else {
+            return;
+        };
+        if !self.clap_available() {
+            return;
+        }
+        let audio = match decode_wav(audio) {
+            Ok(a) => a,
+            Err(e) => return eprintln!("engine: audio for {path}: {e}"),
+        };
+        let (db, models, done) = (self.db.clone(), self.models.clone(), self.embedded.clone());
+        let e = self
+            .embedder
+            .get_or_insert_with(|| Embedder::spawn(db, models, done));
+        let _ = e.tx.send((path.to_owned(), audio));
+    }
+}
+
+/// A base64 WAV (16-bit or float, any rate; channels are mixed) as mono samples.
+fn decode_wav(b64: &str) -> std::result::Result<dhunn_audio::MonoAudio, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| e.to_string())?;
+    let mut r = hound::WavReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let spec = r.spec();
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>(),
+        hound::SampleFormat::Int => {
+            let scale = (1u64 << (spec.bits_per_sample - 1)) as f32;
+            r.samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / scale))
+                .collect::<std::result::Result<_, _>>()
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    let ch = spec.channels.max(1) as usize;
+    let samples = raw
+        .chunks(ch)
+        .map(|c| c.iter().sum::<f32>() / ch as f32)
+        .collect();
+    Ok(dhunn_audio::MonoAudio {
+        samples,
+        sample_rate: spec.sample_rate,
+    })
 }
 
 #[derive(Clone)]
@@ -112,19 +247,33 @@ pub(crate) fn serve<R: BufRead, W: Write>(
     db: &Path,
     args: &SteerArgs,
     input: R,
+    out: W,
+) -> Result<()> {
+    serve_with(db, args, &crate::embed::model_dir(None), input, out)
+}
+
+/// `serve`, with the CLAP model looked for in `models`.
+pub(crate) fn serve_with<R: BufRead, W: Write>(
+    db: &Path,
+    args: &SteerArgs,
+    models: &Path,
+    input: R,
     mut out: W,
 ) -> Result<()> {
     let mut lines = input.lines();
-    let mut st = State::default();
+    let mut st = State {
+        models: models.to_owned(),
+        db: db.to_owned(),
+        ..State::default()
+    };
     let mut pending = None;
     loop {
         let store = open(db)?;
-        let space = SoundSpace::from_store_blended(
-            &store,
-            &AspectWeights::default(),
-            dhunn_index::DEFAULT_CLAP_SHARE,
-        )?;
+        let space =
+            SoundSpace::from_store_blended(&store, &AspectWeights::default(), st.clap_share())?;
         st.dirty = false;
+        st.embedded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let rebuild = if space.len() < 2 {
             learning(
                 store,
@@ -147,6 +296,9 @@ pub(crate) fn serve<R: BufRead, W: Write>(
             )?
         };
         if !rebuild {
+            if let Some(e) = st.embedder.take() {
+                e.finish();
+            }
             return Ok(());
         }
     }
@@ -182,7 +334,8 @@ fn request<R: BufRead, W: Write>(
             }
         };
         let op = req["op"].as_str().unwrap_or("");
-        if st.dirty && op != "measure" && op != "quit" {
+        let changed = st.dirty || st.embedded.load(std::sync::atomic::Ordering::Relaxed);
+        if changed && op != "measure" && op != "quit" {
             *pending = Some(line);
             return Ok(Some(Err(())));
         }
@@ -260,11 +413,16 @@ fn learning<R: BufRead, W: Write>(
             Some(Ok(req)) => req,
         };
         let v = match req["op"].as_str().unwrap_or("") {
-            "hello" => json!({"ok": true, "protocol": PROTOCOL, "user": who,
-                              "tracks": space.len(), "mode": "learning", "exploration": 0.0}),
+            "hello" => {
+                st.hello(&req);
+                json!({"ok": true, "protocol": PROTOCOL, "user": who,
+                       "tracks": space.len(), "mode": "learning", "exploration": 0.0,
+                       "clap": st.clap_available(), "clap_share": st.clap_share()})
+            }
             "measure" => match measure(&mut store, &req) {
                 Ok(()) => {
                     st.dirty = true;
+                    st.queue_audio(&req);
                     json!({"ok": true})
                 }
                 Err(e) => json!({"ok": false, "error": e}),
@@ -446,14 +604,19 @@ impl Engine<'_> {
         };
         let ok = json!({"ok": true});
         let reply = match op {
-            "hello" => json!({
-                "ok": true,
-                "protocol": PROTOCOL,
-                "user": self.who,
-                "tracks": tracks,
-                "mode": self.mode(),
-                "exploration": self.sess.exploration(),
-            }),
+            "hello" => {
+                self.st.hello(req);
+                json!({
+                    "ok": true,
+                    "protocol": PROTOCOL,
+                    "clap": self.st.clap_available(),
+                    "clap_share": self.st.clap_share(),
+                    "user": self.who,
+                    "tracks": tracks,
+                    "mode": self.mode(),
+                    "exploration": self.sess.exploration(),
+                })
+            }
             "next" => match req["from"].as_array() {
                 Some(from) => self.next_from(from),
                 None => self.next(),
@@ -462,6 +625,7 @@ impl Engine<'_> {
             "measure" => match measure(&mut self.store, req) {
                 Ok(()) => {
                     self.st.dirty = true;
+                    self.st.queue_audio(req);
                     json!({"ok": true})
                 }
                 Err(e) => json!({"ok": false, "error": e}),
@@ -1034,17 +1198,33 @@ mod tests {
     /// Like `talk`, with this listener already added to the library.
     fn talk_as(listener: Option<&str>, requests: &[Value]) -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
+        talk_in(
+            dir.path(),
+            listener,
+            &dir.path().join("no-models"),
+            requests,
+        )
+    }
+
+    /// Runs one engine on the library in `dir`, with CLAP looked for in `models`.
+    fn talk_in(
+        dir: &Path,
+        listener: Option<&str>,
+        models: &Path,
+        requests: &[Value],
+    ) -> Vec<Value> {
         if let Some(name) = listener {
-            open(&dir.path().join("lib.db"))
+            open(&dir.join("lib.db"))
                 .unwrap()
                 .add_user(name, 0.5)
                 .unwrap();
         }
         let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
         let mut out = Vec::new();
-        serve(
-            &dir.path().join("lib.db"),
+        serve_with(
+            &dir.join("lib.db"),
             &args(),
+            models,
             input.as_bytes(),
             &mut out,
         )
@@ -1081,6 +1261,68 @@ mod tests {
     fn an_empty_library_still_says_who_is_listening() {
         let r = talk_as(Some("Krish"), &[json!({"op": "hello"})]);
         assert_eq!(r[0]["user"], "Krish", "{}", r[0]);
+    }
+
+    /// 8 s of a tone as a 48 kHz WAV, base64, as a player sends it with `measure`.
+    fn wav_base64(hz: f32) -> String {
+        use base64::Engine as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for i in 0..48_000 * 8 {
+            let t = i as f32 / 48_000.0;
+            w.write_sample(((std::f32::consts::TAU * hz * t).sin() * 12_000.0) as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+        base64::engine::general_purpose::STANDARD.encode(cursor.into_inner())
+    }
+
+    #[test]
+    fn hello_says_whether_clap_can_be_used_and_takes_a_share() {
+        let r = talk(&[json!({"op": "hello", "clap_share": 0.5})]);
+        assert_eq!(r[0]["clap"], false, "{}", r[0]);
+        assert_eq!(r[0]["clap_share"], 0.5, "{}", r[0]);
+        let r = talk(&[json!({"op": "hello"})]);
+        assert_eq!(
+            r[0]["clap_share"], 0.25,
+            "the default stays for local players: {}",
+            r[0]
+        );
+    }
+
+    #[test]
+    fn audio_without_a_model_is_measured_without_clap() {
+        let mut m = measure("yt:aaaaaaaaaaa", 220.0);
+        m["audio"] = json!(wav_base64(220.0));
+        let r = talk(&[m, json!({"op": "hello"})]);
+        assert_eq!(r[0]["ok"], true, "{}", r[0]);
+        assert_eq!(r[1]["tracks"], 1);
+    }
+
+    #[test]
+    fn audio_with_the_model_gets_a_clap_embedding() {
+        let models = dhunn_embed::default_dir(dirs::data_dir().as_deref());
+        if !models.join("clap.json").exists() {
+            eprintln!("skipped: no CLAP model installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = measure("yt:aaaaaaaaaaa", 220.0);
+        a["audio"] = json!(wav_base64(220.0));
+        let mut b = measure("yt:bbbbbbbbbbb", 880.0);
+        b["audio"] = json!(wav_base64(880.0));
+        let r = talk_in(dir.path(), None, &models, &[json!({"op": "hello"}), a, b]);
+        assert_eq!(r[0]["clap"], true, "{}", r[0]);
+        // The engine finishes queued embeddings before it exits.
+        let store = open(&dir.path().join("lib.db")).unwrap();
+        let embedded = store.latest_embeddings(dhunn_embed::MODEL).unwrap();
+        assert_eq!(embedded.len(), 2, "both songs should have CLAP embeddings");
     }
 
     #[test]
